@@ -8,6 +8,7 @@ const { createMacBackend } = require('./macos');
 const { stepVolume, acceptMediaKey } = require('./volume');
 const { createOsAudioSync } = require('./sync');
 const { createSettingsStore, DEFAULT_SHORTCUTS } = require('./settings');
+const { sanitizeErrorMessage } = require('./errors');
 
 const APP_NAME = 'Monitron';
 if (process.platform === 'win32') {
@@ -15,7 +16,7 @@ if (process.platform === 'win32') {
 }
 
 const SMOKE_TEST = process.argv.includes('--smoke-test');
-const WINDOW_BACKGROUND = { dark: '#1c1c1e', light: '#f2f2f7' };
+const WINDOW_BACKGROUND = { dark: '#15171a', light: '#eceef1' };
 
 let queue = Promise.resolve();
 let tray;
@@ -42,7 +43,14 @@ function request(raw) {
   const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, '..', 'scripts', 'windows-volume.ps1'), '-Operation', operation.operation, '-Feature', operation.feature];
   if (operation.operation === 'set') args.push('-Percent', String(operation.value));
   const run = () => new Promise((resolve, reject) => execFile('powershell.exe', args, { timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
-    if (err) return reject(new Error(stderr.trim() || err.message));
+    if (err) {
+      const rawMessage = stderr.trim() || err.message;
+      console.error(`Windows DDC/CI ${operation.feature} ${operation.operation} failed:`, rawMessage);
+      const message = !stderr.trim() && err.killed
+        ? 'Monitor did not respond in time.'
+        : sanitizeErrorMessage(rawMessage);
+      return reject(new Error(message));
+    }
     try {
       resolve(JSON.parse(stdout.trim()));
     } catch {
@@ -483,7 +491,7 @@ function start() {
   });
 
   window = new BrowserWindow({
-    width: 380,
+    width: 400,
     height: 720,
     show: false,
     resizable: false,

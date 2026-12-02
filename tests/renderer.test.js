@@ -10,6 +10,7 @@ function element(dataset = {}, id = '') {
   return {
     id,
     dataset, value: '50', disabled: false, hidden: false, style: { setProperty() {} },
+    attributes: {},
     classList: {
       items: new Set(),
       toggle(name, force) {
@@ -24,7 +25,7 @@ function element(dataset = {}, id = '') {
     },
     listeners: {}, children: [],
     addEventListener(name, callback) { this.listeners[name] = callback; },
-    setAttribute() {},
+    setAttribute(name, val) { this.attributes[name] = val; },
     focus() {},
     click() { if (this.listeners.click) return this.listeners.click(); },
     querySelector(sel) { return sel === 'span' ? childSpan : null; },
@@ -33,7 +34,7 @@ function element(dataset = {}, id = '') {
   };
 }
 
-async function loadRenderer({ brightnessError = null, contrastError = null, inputError = null, initialSettings = {} } = {}) {
+async function loadRenderer({ brightnessError = null, contrastError = null, inputError = null, initialSettings = {}, prefersDark = null } = {}) {
   const nodes = new Map();
   const get = selector => {
     if (!nodes.has(selector)) nodes.set(selector, element({}, selector.replace('#', '')));
@@ -62,6 +63,7 @@ async function loadRenderer({ brightnessError = null, contrastError = null, inpu
   const contrastWrites = [];
   const inputWrites = [];
   const powerWrites = [];
+  const settingPatches = [];
   let settingsChanged;
   let failSave = false;
   let wheelCallback;
@@ -71,6 +73,7 @@ async function loadRenderer({ brightnessError = null, contrastError = null, inpu
     getSettings: async () => ({ settings, capabilities: { launchAtLogin: true } }),
     setSettings: async patch => {
       if (failSave) throw new Error('Could not save settings');
+      settingPatches.push({ ...patch });
       settings = { ...settings, ...patch };
       return { settings };
     },
@@ -113,8 +116,12 @@ async function loadRenderer({ brightnessError = null, contrastError = null, inpu
     })[selector] || [],
     createElement: () => element(), documentElement: element(), body: element(), addEventListener() {}
   };
+  const mockWindow = { monitor };
+  if (prefersDark !== null) {
+    mockWindow.matchMedia = () => ({ matches: prefersDark, addEventListener() {} });
+  }
   vm.runInNewContext(fs.readFileSync(require.resolve('../src/renderer'), 'utf8'), {
-    window: { monitor }, document, console, clearTimeout() {},
+    window: mockWindow, document, console, clearTimeout() {},
     setTimeout(callback) { wheelCallback = callback; }
   });
   await new Promise(resolve => setImmediate(resolve));
@@ -124,7 +131,7 @@ async function loadRenderer({ brightnessError = null, contrastError = null, inpu
   return {
     get, buttons, brightnessButtons, contrastButtons, inputChips, inputs,
     mainTabs, defaultTabRadios, tabs, panes, portEnableCbs, portNameInputs, shortcutKeyInputs,
-    writes, brightnessWrites, contrastWrites, inputWrites, powerWrites, monitor,
+    writes, brightnessWrites, contrastWrites, inputWrites, powerWrites, settingPatches, monitor,
     changeSettings: settingsChanged, flushWheel: () => wheelCallback(), failSave: () => { failSave = true; }
   };
 }
@@ -219,6 +226,15 @@ test('contrast failure stays in its card and leaves other controls usable', asyn
   assert.match(ui.get('#contrast-notice').textContent, /Contrast unavailable: VCP feature unsupported/);
   assert.equal(ui.get('#volume').disabled, false);
   assert.equal(ui.get('#brightness').disabled, false);
+});
+
+test('renderer strips Electron IPC and PowerShell stack traces from error notices', async () => {
+  const rawError = "Error invoking remote method 'contrast': Error: Exception calling \"Run\" with \"3\" argument(s): \"Contrast read failed: DDC/CI invalid message length (0xC0262589)\" At C:\\Users\\rhaito\\AppData\\Local\\Programs\\monitron\\resources\\app\\scripts\\windows-volume.ps1:124 char:1 + [MonitorVolume]::Run($Operation, $Feature, $Value) + ~~~~~ + CategoryInfo : NotSpecified";
+  const ui = await loadRenderer({ contrastError: rawError });
+  assert.equal(
+    ui.get('#contrast-notice').textContent,
+    'Contrast unavailable: Contrast read failed: DDC/CI invalid message length (0xC0262589)'
+  );
 });
 
 test('input card reads active input and allows switching port', async () => {
@@ -339,4 +355,37 @@ test('custom shortcuts inputs save new key bindings', async () => {
   await inputVolUp.listeners.change();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(inputVolUp.value, 'Alt+PageUp');
+});
+
+test('titlebar theme toggle respects system theme and switches between light and dark', async () => {
+  const ui = await loadRenderer({ initialSettings: { theme: 'system' }, prefersDark: true });
+  const toggle = ui.get('#theme-toggle');
+  const sun = ui.get('#theme-icon-sun');
+  const moon = ui.get('#theme-icon-moon');
+
+  // System dark -> show sun icon to switch to light
+  assert.equal(sun.hidden, false);
+  assert.equal(moon.hidden, true);
+  assert.equal(toggle.attributes['aria-label'], 'Switch to light theme');
+
+  // Click toggles to light
+  await toggle.listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ui.settingPatches.at(-1), { theme: 'light' });
+  assert.equal(sun.hidden, true);
+  assert.equal(moon.hidden, false);
+  assert.equal(toggle.attributes['aria-label'], 'Switch to dark theme');
+  assert.equal(toggle.disabled, false);
+
+  // Click again toggles to dark
+  await toggle.listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ui.settingPatches.at(-1), { theme: 'dark' });
+  assert.equal(sun.hidden, false);
+  assert.equal(moon.hidden, true);
+
+  // External settings update syncs icons
+  ui.changeSettings({ ...DEFAULTS, theme: 'light' });
+  assert.equal(sun.hidden, true);
+  assert.equal(moon.hidden, false);
 });

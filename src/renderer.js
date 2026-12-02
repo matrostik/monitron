@@ -16,6 +16,9 @@ const muteLabel = $('#mute-label');
 const speakerIconBtn = $('#speaker-icon-btn');
 const speakerSvg = $('#speaker-svg');
 const refreshBtn = $('#refresh');
+const themeToggle = $('#theme-toggle');
+const themeIconSun = $('#theme-icon-sun');
+const themeIconMoon = $('#theme-icon-moon');
 const shortcutFooter = $('#shortcut-footer');
 
 const brightnessSlider = $('#brightness');
@@ -54,6 +57,9 @@ const shortcutKeyInputs = $$('.shortcut-key-input[data-shortcut-key]');
 
 const isMac = window.monitor.platform === 'darwin';
 const KEYS = isMac ? { mod: '⌘', alt: '⌥', shift: '⇧' } : { mod: 'Ctrl', alt: 'Alt', shift: 'Shift' };
+const darkSchemeQuery = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-color-scheme: dark)')
+  : null;
 
 $('#win-close')?.addEventListener('click', () => window.monitor.close());
 $('#win-minimize')?.addEventListener('click', () => window.monitor.minimize());
@@ -70,6 +76,52 @@ let inputBusy = false;
 let inputConnected = false;
 let settings = null;
 let appInfo = null;
+
+// ---------------------------------------------------------------------------
+// Error formatting (strip Electron IPC and PowerShell ErrorRecord wrappers)
+// ---------------------------------------------------------------------------
+
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i;
+const PS_METHOD_ERROR = /Exception calling "[^"]+" with "\d+" argument\(s\):\s*"([^"]+)"/;
+const PS_TRACE_TAIL = /\s+(?:At\s+(?:[A-Za-z]:\\|\/|line:\d+)|\+\s+CategoryInfo\b)[\s\S]*$/i;
+
+function formatError(error, fallback = 'The display did not respond.') {
+  const raw = typeof error === 'string' ? error : (error?.message || '');
+  let text = raw.trim().replace(IPC_ERROR_PREFIX, '').trim();
+  if (!text) return fallback;
+  const methodMatch = text.match(PS_METHOD_ERROR);
+  if (methodMatch && methodMatch[1].trim()) {
+    text = methodMatch[1].trim();
+  } else {
+    text = text.replace(PS_TRACE_TAIL, '').trim();
+  }
+  return text.replace(/\s+/g, ' ').trim() || fallback;
+}
+
+// ---------------------------------------------------------------------------
+// Theme quick toggle (titlebar Sun / Moon)
+// ---------------------------------------------------------------------------
+
+function isDarkThemeActive() {
+  if (settings?.theme === 'dark') return true;
+  if (settings?.theme === 'light') return false;
+  return !!darkSchemeQuery?.matches;
+}
+
+function syncThemeToggle() {
+  if (!themeToggle) return;
+  const isDark = isDarkThemeActive();
+  if (themeIconSun) themeIconSun.hidden = !isDark;
+  if (themeIconMoon) themeIconMoon.hidden = isDark;
+  const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
+  themeToggle.title = label;
+  themeToggle.setAttribute('aria-label', label);
+}
+
+themeToggle?.addEventListener('click', () => {
+  saveSetting({ theme: isDarkThemeActive() ? 'light' : 'dark' }, themeToggle);
+});
+darkSchemeQuery?.addEventListener?.('change', syncThemeToggle);
 
 // ---------------------------------------------------------------------------
 // Main Category Tabs Navigation (All / Audio / Picture / Inputs)
@@ -163,15 +215,6 @@ function syncControls() {
 
 // Shared step-button and keydown handler used by volume, brightness, and contrast.
 function bindLevelControl({ slider: sliderEl, stepButtons: buttons, presetChips: chips, steps, isBusy, render, apply }) {
-  const step = direction => {
-    if (isBusy()) return;
-    const { fine, large } = steps();
-    const amount = direction < 0 ? -large : large;
-    const target = Math.max(0, Math.min(100, Number(sliderEl.value) + amount));
-    render(target);
-    apply(target);
-  };
-
   buttons.forEach(btn => btn.addEventListener('click', () => {
     if (isBusy()) return;
     const delta = Number(btn.dataset.step);
@@ -220,7 +263,7 @@ function bindLevelControl({ slider: sliderEl, stepButtons: buttons, presetChips:
 async function perform(operation, target) {
   if (busy) return;
   busy = true;
-  setStatus('busy', 'Communicating with display…');
+  setStatus('busy', 'Syncing…');
   syncControls();
   try {
     const result = operation === 'read'
@@ -229,14 +272,14 @@ async function perform(operation, target) {
     connected = true;
     updateVisuals(result.current, result.muted);
     setMuted(result.muted);
-    setStatus('connected', 'LG UltraWide 49WQ95C');
+    setStatus('connected', 'DDC/CI ready');
     const mismatch = result.requested != null && result.current !== result.requested;
     showNotice(notice, mismatch ? `Requested ${result.requested}%, but the monitor reports ${result.current}%.` : '');
   } catch (error) {
     connected = false;
     value.textContent = '—';
     setStatus('disconnected', 'Display unavailable');
-    showNotice(notice, error.message || 'The display did not respond.');
+    showNotice(notice, formatError(error, 'The display did not respond.'));
   } finally {
     busy = false;
     syncControls();
@@ -253,12 +296,12 @@ async function performMuteToggle() {
     const result = next ? await window.monitor.mute() : await window.monitor.unmute();
     connected = true;
     setMuted(result.muted);
-    setStatus('connected', 'LG UltraWide 49WQ95C');
+    setStatus('connected', 'DDC/CI ready');
     showNotice(notice, '');
   } catch (error) {
     connected = false;
     setStatus('disconnected', 'Display unavailable');
-    showNotice(notice, error.message || 'The display did not respond.');
+    showNotice(notice, formatError(error, 'The display did not respond.'));
   } finally {
     busy = false;
     syncControls();
@@ -277,14 +320,13 @@ bindLevelControl({
 
 muteButton.addEventListener('click', performMuteToggle);
 speakerIconBtn.addEventListener('click', performMuteToggle);
-refreshBtn.addEventListener('click', () => perform('read'));
 
 window.monitor.onChanged(result => {
   if (busy) return;
   connected = true;
   updateVisuals(result.current, result.muted);
   setMuted(result.muted);
-  setStatus('connected', 'LG UltraWide 49WQ95C');
+  setStatus('connected', 'DDC/CI ready');
   showNotice(notice, '');
   syncControls();
 });
@@ -323,7 +365,7 @@ async function performBrightness(operation, target) {
   } catch (error) {
     brightnessConnected = false;
     brightnessValue.textContent = '—';
-    showNotice(brightnessNotice, `Brightness unavailable: ${error.message || 'the monitor did not respond.'}`);
+    showNotice(brightnessNotice, `Brightness unavailable: ${formatError(error, 'the monitor did not respond.')}`);
   } finally {
     brightnessBusy = false;
     syncBrightnessControls();
@@ -382,7 +424,7 @@ async function performContrast(operation, target) {
   } catch (error) {
     contrastConnected = false;
     contrastValue.textContent = '—';
-    showNotice(contrastNotice, `Contrast unavailable: ${error.message || 'the monitor did not respond.'}`);
+    showNotice(contrastNotice, `Contrast unavailable: ${formatError(error, 'the monitor did not respond.')}`);
   } finally {
     contrastBusy = false;
     syncContrastControls();
@@ -457,7 +499,7 @@ async function performInput(operation, target) {
   } catch (error) {
     inputConnected = false;
     inputValue.textContent = '—';
-    showNotice(inputNotice, `Input unavailable: ${error.message || 'the monitor did not respond.'}`);
+    showNotice(inputNotice, `Input unavailable: ${formatError(error, 'the monitor did not respond.')}`);
   } finally {
     inputBusy = false;
     syncInputControls();
@@ -473,7 +515,7 @@ async function performStandby() {
     await window.monitor.power.standby();
     showNotice(inputNotice, 'Display in standby mode.');
   } catch (error) {
-    showNotice(inputNotice, `Could not set standby: ${error.message || 'no response.'}`);
+    showNotice(inputNotice, `Could not set standby: ${formatError(error, 'no response.')}`);
   } finally {
     inputBusy = false;
     syncInputControls();
@@ -559,6 +601,7 @@ function renderSettings() {
   labelStepButtons(stepButtons, settings.volumeStep, settings.largeVolumeStep);
   labelStepButtons(brightnessStepButtons, settings.brightnessStep, settings.largeBrightnessStep);
   labelStepButtons(contrastStepButtons, settings.contrastStep, settings.largeContrastStep);
+  syncThemeToggle();
 
   // Render Port Configuration in Settings & Main view
   if (settings.ports) {
@@ -604,7 +647,7 @@ async function saveSetting(patch, control) {
     settings = result.settings;
     showNotice(settingsNotice, result.error);
   } catch (error) {
-    showNotice(settingsNotice, error.message);
+    showNotice(settingsNotice, formatError(error, 'Could not save settings.'));
   } finally {
     if (control) control.disabled = wasDisabled;
     renderSettings();
@@ -706,7 +749,7 @@ async function loadSettings() {
       switchMainTab(settings.defaultMainTab);
     }
   } catch (error) {
-    showNotice(settingsNotice, `Could not load settings: ${error.message}`);
+    showNotice(settingsNotice, `Could not load settings: ${formatError(error, 'unexpected error.')}`);
   }
   renderSettings();
 }
@@ -751,14 +794,14 @@ openFolderBtn?.addEventListener('click', async () => {
       if (res && res.error) showNotice(settingsNotice, res.error);
     }
   } catch (error) {
-    showNotice(settingsNotice, error.message);
+    showNotice(settingsNotice, formatError(error, 'Could not open settings folder.'));
   }
 });
 
 copyDiagnosticsBtn?.addEventListener('click', async () => {
   try {
     const text = [
-      `Monitron v${appInfo?.version || '0.1.7'}`,
+      `Monitron v${appInfo?.version || '0.1.8'}`,
       `Platform: ${appInfo?.platform || window.monitor.platform} (${appInfo?.arch || ''})`,
       `Backend: ${appInfo?.backend || 'DDC/CI'}`,
       `Target: ${appInfo?.targetDisplay || 'LG UltraWide 49WQ95C'}`,
@@ -781,7 +824,7 @@ copyDiagnosticsBtn?.addEventListener('click', async () => {
       }, 1500);
     }
   } catch (error) {
-    showNotice(settingsNotice, `Failed to copy: ${error.message}`);
+    showNotice(settingsNotice, `Failed to copy: ${formatError(error, 'clipboard unavailable.')}`);
   }
 });
 
@@ -789,13 +832,20 @@ copyDiagnosticsBtn?.addEventListener('click', async () => {
 // Startup
 // ---------------------------------------------------------------------------
 
+function refreshAll() {
+  return perform('read')
+    .then(() => performBrightness('read'))
+    .then(() => performContrast('read'))
+    .then(() => performInput('read'));
+}
+
+refreshBtn.addEventListener('click', refreshAll);
+
 syncControls();
 syncBrightnessControls();
 syncContrastControls();
 syncInputControls();
+syncThemeToggle();
 loadSettings();
 loadAbout();
-perform('read')
-  .then(() => performBrightness('read'))
-  .then(() => performContrast('read'))
-  .then(() => performInput('read'));
+refreshAll();
